@@ -45,6 +45,14 @@ def parse_arguments():
     parser.add_argument('--parent-folder', type=str, required=True, help='Path to the parent folder containing all image set folders (RTI_01, RTI_02, etc.)')
     parser.add_argument('--linear-tiff', action='store_true',
                        help='Save TIFFs in linear gamma (for further processing). Default is sRGB-encoded for viewing.')
+    parser.add_argument('--tiff-input-gamma', type=str, choices=['srgb', 'linear'], default='srgb',
+                       help='Gamma encoding of 16-bit TIFF INPUT images (default: srgb). '
+                            'Flatfield correction is a division and is only valid in linear '
+                            'light: "srgb" undoes the standard sRGB encoding applied by most '
+                            'raw converters before correcting; use "linear" only if your '
+                            'TIFFs were exported with linear gamma. Ignored for ARW files. '
+                            'Must match the setting used when generating coefficients from '
+                            'TIFF white boards.')
     args = parser.parse_args()
     
     # If no specific output is selected, default to all
@@ -91,7 +99,9 @@ def setup_directories(args, folder_name):
     folder_num = extract_image_number(folder_name)
     if folder_num:
         # Zero-pad to 2 digits (e.g., RTI_1 → RTI_01)
-        median_base = re.sub(r'\d+', folder_num.zfill(2), folder_name)
+        # count=1: only replace the first number group, so a folder like
+        # "RTI_2024_scan_1" doesn't get every number rewritten
+        median_base = re.sub(r'\d+', folder_num.zfill(2), folder_name, count=1)
     else:
         median_base = folder_name
     output_median_file = f"{median_base}{median_extension}"
@@ -104,7 +114,8 @@ def setup_directories(args, folder_name):
         'output_dir_jpg': output_dir_jpg,
         'median_output_dir': median_output_dir,
         'output_median_file': output_median_file,
-        'num_cores': args.num_cores
+        'num_cores': args.num_cores,
+        'tiff_input_gamma': args.tiff_input_gamma
     }
     
     # Only create directories for the outputs that will be generated
@@ -128,8 +139,10 @@ shift_x = 0
 shift_y = 0
 center_crop = True
 
-# Supported RAW extensions (currently Sony only)
-RAW_EXTENSIONS = ('.ARW', '.arw')
+# Supported input extensions: Sony ARW raw files plus 8/16-bit TIFFs
+RAW_EXTENSIONS = ('.arw',)
+TIFF_EXTENSIONS = ('.tif', '.tiff')
+INPUT_EXTENSIONS = RAW_EXTENSIONS + TIFF_EXTENSIONS
 
 COLORSPACE_ENUM = getattr(rawpy, "ColorSpace", None)
 LINEAR_OUTPUT_COLORSPACE = None
@@ -160,6 +173,62 @@ def linear_to_srgb(linear):
         12.92 * linear,
         1.055 * np.power(np.clip(linear, 0.0031308, None), 1.0/2.4) - 0.055
     )
+
+
+def srgb_to_linear(srgb):
+    """
+    Inverse of the IEC 61966-2-1 sRGB transfer function.
+
+    Args:
+        srgb: numpy array with values in [0, 1] range (sRGB-encoded)
+
+    Returns:
+        Linear-light array in [0, 1] range
+    """
+    return np.where(
+        srgb <= 0.04045,
+        srgb / 12.92,
+        np.power((np.clip(srgb, 0.04045, None) + 0.055) / 1.055, 2.4)
+    )
+
+
+def load_input_image_linear(path, tiff_input_gamma='srgb'):
+    """
+    Load an input image (ARW or TIFF) as linear-light uint16 RGB.
+
+    ARW files are decoded with rawpy, which outputs linear light directly.
+    TIFFs are read with tifffile and linearized according to tiff_input_gamma,
+    because the flatfield division is only mathematically valid in linear light.
+    """
+    if path.lower().endswith(TIFF_EXTENSIONS):
+        image = tifffile.imread(path)
+        if image.ndim == 3 and image.shape[2] == 4:
+            image = image[:, :, :3]  # drop alpha
+        if image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError(f"TIFF input must be RGB, got shape {image.shape}")
+        if image.dtype == np.uint8:
+            image = image.astype(np.float32) * (65535.0 / 255.0)
+        elif image.dtype == np.uint16:
+            image = image.astype(np.float32)
+        else:
+            raise ValueError(f"Unsupported TIFF dtype: {image.dtype} (use 8- or 16-bit)")
+        if tiff_input_gamma == 'srgb':
+            image = srgb_to_linear(image / 65535.0) * 65535.0
+        return np.clip(image, 0, 65535).astype(np.uint16)
+
+    with rawpy.imread(path) as raw:
+        # NOTE: gamma=(1, 1) outputs LINEAR light values - this is correct for
+        # flatfield correction math. Gamma encoding is applied at save time.
+        post_kwargs = dict(
+            use_camera_wb=True,
+            half_size=False,
+            no_auto_bright=True,
+            output_bps=16,
+            gamma=(1, 1)  # Linear output for correct flatfield math
+        )
+        if LINEAR_OUTPUT_COLORSPACE is not None:
+            post_kwargs['output_color'] = LINEAR_OUTPUT_COLORSPACE
+        return raw.postprocess(**post_kwargs)
 
 
 def apply_srgb_gamma_16bit(image_16bit):
@@ -268,12 +337,27 @@ def flat_field_correction(image, fitted_flat):
         Corrected image with uniform illumination
     """
     flat_mean = np.mean(fitted_flat)
+    if not np.isfinite(flat_mean) or flat_mean <= 0:
+        raise ValueError("Fitted flatfield surface has a non-positive mean; check coefficient files")
     normalized_flat = fitted_flat / flat_mean
-    # Epsilon protects against division by zero in dark regions of the flat
-    # Since normalized_flat has mean=1, use a tiny value (0.0001 = 0.01% of normalized range)
-    epsilon = 0.0001
-    
-    corr_image = cv2.divide(image.astype(np.float32), normalized_flat + epsilon)
+
+    # High-degree polynomials can undershoot to zero or negative values near
+    # the image corners. Clamp to a small positive floor so division never
+    # flips sign or explodes (a plain epsilon does not guard against
+    # negative flat values).
+    FLAT_FLOOR = 0.01  # 1% of mean brightness
+    low_pixels = np.sum(normalized_flat < FLAT_FLOOR)
+    if low_pixels > 0:
+        print(f"  WARNING: {low_pixels} flatfield pixels below {FLAT_FLOOR:.2f}x mean brightness; "
+              f"clamped to avoid sign flips / extreme boosting")
+    normalized_flat = np.maximum(normalized_flat, FLAT_FLOOR)
+
+    image_float = image.astype(np.float32)
+    if image_float.ndim == 3 and normalized_flat.ndim == 2:
+        # Grayscale flat applied to an RGB image: broadcast across channels
+        # (cv2.divide would raise a shape error here)
+        normalized_flat = normalized_flat[:, :, None]
+    corr_image = image_float / normalized_flat
     
     # Check for clipping and warn if significant
     max_val = np.max(corr_image)
@@ -489,12 +573,16 @@ def process_all_images(img_files, paths, median_range=None, per_channel=False):
         try:
             # Parse the range (e.g., "01-04")
             start_num, end_num = median_range.split('-')
-            
+            # Compare numerically, not as strings: string comparison wrongly
+            # excludes "004" from "01-04" and includes "01234" in it.
+            start_int = int(start_num)
+            end_int = int(end_num)
+
             # Filter files based on their numerical part
             filtered_files = []
             for file in img_files:
                 num = extract_image_number(file)
-                if num and start_num <= num <= end_num:
+                if num and start_int <= int(num) <= end_int:
                     filtered_files.append(file)
             
             if not filtered_files:
@@ -536,13 +624,15 @@ def save_processed_images(processed_images, paths, generate_tiff=True, generate_
     for img_file, image in processed_images.items():
         # Save as TIFF if requested
         if generate_tiff:
-            tiff_output_path = os.path.join(paths['output_dir_tiff'], os.path.basename(img_file)[:-4] + '.tif')
+            tiff_output_path = os.path.join(paths['output_dir_tiff'],
+                                            os.path.splitext(os.path.basename(img_file))[0] + '.tif')
             save_tiff_image(image, tiff_output_path, bit_depth, linear=linear_tiff)
             print(f"TIFF file saved: {tiff_output_path}")
             
         # Save as JPG if requested (always 8-bit sRGB)
         if generate_jpg:
-            base_output_path = os.path.join(paths['output_dir_jpg'], os.path.basename(img_file)[:-4] + '.jpg')
+            base_output_path = os.path.join(paths['output_dir_jpg'],
+                                            os.path.splitext(os.path.basename(img_file))[0] + '.jpg')
             saved_path = save_jpeg_image(image, base_output_path)
             print(f"JPG file saved: {saved_path}")
 
@@ -584,55 +674,53 @@ def process_single_raw_image(img_file, paths, per_channel=False):
 
     coeffs_path = None
     if image_num:
-        pattern_rgb = re.compile(rf".*{re.escape(image_num)}.*_coeffs_rgb\.pkl$", re.IGNORECASE)
-        pattern_gray = re.compile(rf".*{re.escape(image_num)}.*_coeffs\.pkl$", re.IGNORECASE)
+        # Match by numeric VALUE, not substring: a loose ".*1.*" pattern would
+        # also match coefficient files numbered 10, 11, 21, 100, ... and
+        # silently apply the wrong LED's correction.
+        target_num = int(image_num)
 
         for entry in sorted(os.listdir(paths['coeffs_dir'])):
+            entry_lower = entry.lower()
+            if not entry_lower.endswith('.pkl'):
+                continue
+            entry_num = extract_image_number(entry)
+            if entry_num is None or int(entry_num) != target_num:
+                continue
             candidate_path = os.path.join(paths['coeffs_dir'], entry)
-            if pattern_rgb.match(entry):
+            if entry_lower.endswith('_coeffs_rgb.pkl'):
                 coeffs_path = candidate_path
                 per_channel = True
                 break
-            if coeffs_path is None and pattern_gray.match(entry):
+            if coeffs_path is None and entry_lower.endswith('_coeffs.pkl'):
                 coeffs_path = candidate_path
 
     if coeffs_path and os.path.exists(coeffs_path):
         print(f"Processing {img_file} with {coeffs_path}")
-        
-        # Load the image using rawpy
-        with rawpy.imread(os.path.join(paths['img_dir'], img_file)) as raw:
-            # Postprocess to convert the raw image to a visible spectrum image
-            # NOTE: gamma=(1, 1) outputs LINEAR light values - this is correct for
-            # flatfield correction math. Gamma encoding is applied at save time.
-            post_kwargs = dict(
-                use_camera_wb=True,
-                half_size=False,
-                no_auto_bright=True,
-                output_bps=16,
-                gamma=(1, 1)  # Linear output for correct flatfield math
-            )
-            if LINEAR_OUTPUT_COLORSPACE is not None:
-                post_kwargs['output_color'] = LINEAR_OUTPUT_COLORSPACE
-            image = raw.postprocess(**post_kwargs)
-            image_float = image.astype(np.float32)
-            
-            if per_channel:
-                # Apply per-channel correction (R, G, B separately)
-                corrected_image = load_polynomial_and_apply(image_float, coeffs_path, per_channel=True)
-            else:
-                # Apply grayscale correction to each channel
-                for i in range(3):  # Assuming image is RGB
-                    image_float[:, :, i] = load_polynomial_and_apply(image_float[:, :, i], coeffs_path, per_channel=False)
-                corrected_image = image_float
-            
-            # After correction, clip the image values to ensure they are within valid range
-            # Image remains in LINEAR space - gamma encoding happens at save time
-            corrected_image = np.clip(corrected_image, 0, 65535).astype(np.uint16)
-            
-            # Crop the corrected image based on the specified parameters
-            cropped_image = crop_image(corrected_image, target_width, target_height, center_crop=center_crop, shift_x=shift_x, shift_y=shift_y)
-            
-            return cropped_image
+
+        # Load the image as linear light (rawpy for ARW, tifffile for TIFF)
+        image = load_input_image_linear(
+            os.path.join(paths['img_dir'], img_file),
+            tiff_input_gamma=paths.get('tiff_input_gamma', 'srgb')
+        )
+        image_float = image.astype(np.float32)
+
+        if per_channel:
+            # Apply per-channel correction (R, G, B separately)
+            corrected_image = load_polynomial_and_apply(image_float, coeffs_path, per_channel=True)
+        else:
+            # Apply grayscale correction to each channel
+            for i in range(3):  # Assuming image is RGB
+                image_float[:, :, i] = load_polynomial_and_apply(image_float[:, :, i], coeffs_path, per_channel=False)
+            corrected_image = image_float
+
+        # After correction, clip the image values to ensure they are within valid range
+        # Image remains in LINEAR space - gamma encoding happens at save time
+        corrected_image = np.clip(corrected_image, 0, 65535).astype(np.uint16)
+
+        # Crop the corrected image based on the specified parameters
+        cropped_image = crop_image(corrected_image, target_width, target_height, center_crop=center_crop, shift_x=shift_x, shift_y=shift_y)
+
+        return cropped_image
     else:
         print(f"No coefficients found for {img_file}, skipping.")
         return None
@@ -643,6 +731,7 @@ def print_config(args, paths):
     print(f"Input directory: {paths['img_dir']}")
     print(f"Coefficients directory: {paths['coeffs_dir']}")
     print(f"Correction mode: {'Per-channel (R, G, B)' if args.per_channel else 'Grayscale'}")
+    print(f"TIFF input gamma: {args.tiff_input_gamma} (ARW inputs are always linear)")
     
     if args.all or args.tiff:
         print(f"Output TIFF directory: {paths['output_dir_tiff']}")
@@ -691,18 +780,24 @@ if __name__ == "__main__":
         print(f"ERROR: Parent folder '{parent_folder}' does not exist or is not a directory.")
         exit(1)
     
-    # Find all subfolders with raw images (look for folders with .ARW files)
+    # Find all subfolders with input images (ARW or TIFF)
     image_folders = []
     for folder_name in sorted(os.listdir(parent_folder)):
+        # Skip output folders generated by this tool - important now that
+        # TIFFs are accepted as input, otherwise re-runs would pick up the
+        # previously corrected TIFF outputs as new inputs
+        if '_flatfield_' in folder_name or folder_name.startswith('median_images'):
+            continue
         folder_path = os.path.join(parent_folder, folder_name)
         if os.path.isdir(folder_path):
-            raw_files = sorted(f for f in os.listdir(folder_path) if f.endswith(RAW_EXTENSIONS))
-            if raw_files:
-                    image_folders.append(folder_name)
-    
+            input_files = sorted(f for f in os.listdir(folder_path)
+                                 if f.lower().endswith(INPUT_EXTENSIONS))
+            if input_files:
+                image_folders.append(folder_name)
+
     if not image_folders:
-        print(f"ERROR: No folders with Sony ARW images found in '{parent_folder}'.")
-        print(f"This tool is designed for Sony cameras. Please check your file paths.")
+        print(f"ERROR: No folders with ARW or TIFF images found in '{parent_folder}'.")
+        print(f"Supported inputs: Sony ARW raw files and 8/16-bit TIFFs. Please check your file paths.")
         exit(1)
     
     print("=" * 80)
@@ -721,14 +816,14 @@ if __name__ == "__main__":
         # Print configuration for this folder
         print_config(args, paths)
         
-        # Get all raw files in this folder
-        raw_files = sorted(f for f in os.listdir(paths['img_dir']) if f.endswith(RAW_EXTENSIONS))
+        # Get all input files (ARW or TIFF) in this folder
+        raw_files = sorted(f for f in os.listdir(paths['img_dir'])
+                           if f.lower().endswith(INPUT_EXTENSIONS))
         if not raw_files:
-            print(f"Warning: No Sony ARW files found in {folder_name}, skipping.")
-            print(f"This tool is designed for Sony cameras.")
+            print(f"Warning: No ARW or TIFF files found in {folder_name}, skipping.")
             continue
-        
-        print(f"Found {len(raw_files)} raw images to process.")
+
+        print(f"Found {len(raw_files)} input images to process.")
         
         # Process all necessary images first
         processed_images, median_files = process_all_images(raw_files, paths, args.median_range, args.per_channel)
