@@ -16,6 +16,7 @@ import argparse
 import numpy as np
 import cv2
 import rawpy
+import tifffile
 import pickle  # For saving polynomial coefficients
 from sklearn.preprocessing import PolynomialFeatures
 from sklearn.linear_model import LinearRegression
@@ -40,9 +41,96 @@ def parse_arguments():
                        help='Directory containing white board ARW images (default: RTI_flats)')
     parser.add_argument('--output-dir', type=str, default='flat_coeffs',
                        help='Output directory for coefficient files (default: flat_coeffs)')
+    parser.add_argument('--fit-subsample', type=int, default=4,
+                       help='Fit the polynomial on every Nth pixel in x and y (default: 4). '
+                            '1 = use all pixels, which needs ~5 GB RAM at degree 5 on a 61 MP '
+                            'image. The fitted surface is smooth, so subsampling does not '
+                            'measurably change the coefficients.')
+    parser.add_argument('--tiff-input-gamma', type=str, choices=['srgb', 'linear'], default='srgb',
+                       help='Gamma encoding of 16-bit TIFF inputs (default: srgb). Flatfield '
+                            'math requires linear light: "srgb" undoes the standard sRGB '
+                            'encoding applied by most raw converters; use "linear" only if '
+                            'your TIFFs were exported with linear gamma. Ignored for ARW '
+                            'files (raw decoding is always linear).')
     return parser.parse_args()
 
-def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, per_channel=False):
+
+def srgb_to_linear(srgb):
+    """Inverse of the IEC 61966-2-1 sRGB transfer function. Input/output in [0, 1]."""
+    return np.where(
+        srgb <= 0.04045,
+        srgb / 12.92,
+        np.power((np.clip(srgb, 0.04045, None) + 0.055) / 1.055, 2.4)
+    )
+
+
+def load_flat_image_linear(path, tiff_input_gamma='srgb'):
+    """
+    Load a white board reference image as linear-light values.
+
+    ARW files are decoded with rawpy (linear by construction). 16-bit TIFFs
+    are read with tifffile and linearized according to tiff_input_gamma,
+    because dividing by a gamma-encoded flat would mis-correct the images.
+    """
+    if path.lower().endswith(('.tif', '.tiff')):
+        image = tifffile.imread(path)
+        if image.ndim == 3 and image.shape[2] == 4:
+            image = image[:, :, :3]  # drop alpha
+        if image.ndim not in (2, 3):
+            raise ValueError(f"Unsupported TIFF shape: {image.shape}")
+        if image.dtype == np.uint8:
+            image = image.astype(np.float32) * (65535.0 / 255.0)
+        elif image.dtype == np.uint16:
+            image = image.astype(np.float32)
+        else:
+            raise ValueError(f"Unsupported TIFF dtype: {image.dtype} (use 8- or 16-bit)")
+        if tiff_input_gamma == 'srgb':
+            image = srgb_to_linear(image / 65535.0) * 65535.0
+        return np.clip(image, 0, 65535).astype(np.uint16)
+
+    with rawpy.imread(path) as raw:
+        post_kwargs = dict(
+            use_camera_wb=True,
+            half_size=False,
+            no_auto_bright=True,
+            output_bps=16,
+            gamma=(1, 1)
+        )
+        if LINEAR_OUTPUT_COLORSPACE is not None:
+            post_kwargs['output_color'] = LINEAR_OUTPUT_COLORSPACE
+        return raw.postprocess(**post_kwargs)
+
+
+def _fit_surface(channel_data, degree, subsample=1):
+    """
+    Fit a 2D polynomial surface to one image channel.
+
+    Coordinates are normalized to [-1, 1] using the FULL image dimensions,
+    so the saved coefficients are independent of the subsampling step and
+    can be evaluated on the full-resolution grid at correction time.
+
+    Returns (coef, intercept).
+    """
+    h, w = channel_data.shape
+    step = max(1, int(subsample))
+
+    denom_x = max(w - 1, 1)
+    denom_y = max(h - 1, 1)
+    yy, xx = np.mgrid[0:h:step, 0:w:step]
+    x = (xx.astype(np.float32) / denom_x) * 2 - 1
+    y = (yy.astype(np.float32) / denom_y) * 2 - 1
+    features = np.stack([x.ravel(), y.ravel()], axis=1)
+    targets = channel_data[::step, ::step].astype(np.float32).ravel()
+
+    poly = PolynomialFeatures(degree=degree)
+    poly_features = poly.fit_transform(features).astype(np.float32, copy=False)
+
+    model = LinearRegression()
+    model.fit(poly_features, targets)
+    return model.coef_.astype(np.float32), float(model.intercept_)
+
+def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, per_channel=False,
+                                    fit_subsample=4):
     """
     Fit a polynomial surface to a white board flatfield image and save coefficients.
     
@@ -74,28 +162,11 @@ def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, pe
         
         for channel_idx, channel_name in enumerate(['R', 'G', 'B']):
             channel_data = flat[:, :, channel_idx].astype(np.float32)
-            h, w = channel_data.shape
-            
-            # Generate grid coordinates
-            yy, xx = np.indices((h, w))
-            denom_x = max(w - 1, 1)
-            denom_y = max(h - 1, 1)
-            x = (xx.astype(np.float32) / denom_x) * 2 - 1
-            y = (yy.astype(np.float32) / denom_y) * 2 - 1
-            features = np.stack([x.ravel(), y.ravel()], axis=1)
-            
-            # Generate polynomial features
-            poly = PolynomialFeatures(degree=degree)
-            poly_features = poly.fit_transform(features)
-            poly_features = poly_features.astype(np.float32, copy=False)
-            
-            # Fit a linear model
-            model = LinearRegression()
-            model.fit(poly_features, channel_data.ravel())
-            
+            coef, intercept = _fit_surface(channel_data, degree, subsample=fit_subsample)
+
             coeffs_list.append({
-                'coef': model.coef_.astype(np.float32),
-                'intercept': float(model.intercept_),
+                'coef': coef,
+                'intercept': intercept,
                 'shape': channel_data.shape,
                 'channel': channel_name
             })
@@ -118,32 +189,16 @@ def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, pe
             print(f"  Fitting grayscale polynomial (degree {degree})")
         
         flat = flat.astype(np.float32)
-        h, w = flat.shape
-        # Generate grid coordinates
-        yy, xx = np.indices((h, w))
-        denom_x = max(w - 1, 1)
-        denom_y = max(h - 1, 1)
-        x = (xx.astype(np.float32) / denom_x) * 2 - 1
-        y = (yy.astype(np.float32) / denom_y) * 2 - 1
-        features = np.stack([x.ravel(), y.ravel()], axis=1)
-        
-        # Generate polynomial features
-        poly = PolynomialFeatures(degree=degree)
-        poly_features = poly.fit_transform(features)
-        poly_features = poly_features.astype(np.float32, copy=False)
-        
-        # Fit a linear model
-        model = LinearRegression()
-        model.fit(poly_features, flat.ravel())
-        
+        coef, intercept = _fit_surface(flat, degree, subsample=fit_subsample)
+
         # Save the model coefficients
         coeffs_path = os.path.join(save_dir, flat_file_name + '_coeffs.pkl')
         with open(coeffs_path, 'wb') as f:
             pickle.dump({
                 'per_channel': False,
                 'degree': degree,
-                'coef': model.coef_.astype(np.float32),
-                'intercept': float(model.intercept_),
+                'coef': coef,
+                'intercept': intercept,
                 'shape': flat.shape,
                 'powers': powers,
                 'coordinate_normalization': '[-1, 1]'
@@ -151,7 +206,8 @@ def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, pe
     
     print(f"  Coefficients saved: {coeffs_path}")
 
-def process_and_save_flat_files(flat_dir, save_dir, degree=5, per_channel=False):
+def process_and_save_flat_files(flat_dir, save_dir, degree=5, per_channel=False, fit_subsample=4,
+                                tiff_input_gamma='srgb'):
     """
     Process all white board ARW files in flat_dir and generate polynomial coefficients.
     
@@ -163,12 +219,13 @@ def process_and_save_flat_files(flat_dir, save_dir, degree=5, per_channel=False)
         degree: Polynomial degree (default: 5)
         per_channel: If True, fit R, G, B separately for color accuracy
     """
-    # Find all ARW files
-    flat_files = sorted(f for f in os.listdir(flat_dir) if f.upper().endswith('.ARW'))
-    
+    # Find all ARW and TIFF files
+    flat_files = sorted(f for f in os.listdir(flat_dir)
+                        if f.lower().endswith(('.arw', '.tif', '.tiff')))
+
     if not flat_files:
-        print(f"ERROR: No Sony ARW files found in '{flat_dir}'")
-        print("This tool is designed for Sony cameras. Please check your file paths.")
+        print(f"ERROR: No ARW or TIFF files found in '{flat_dir}'")
+        print("Supported inputs: Sony ARW raw files and 8/16-bit TIFFs. Please check your file paths.")
         return
     
     num_coeffs = int((degree+1)*(degree+2)/2)
@@ -182,18 +239,12 @@ def process_and_save_flat_files(flat_dir, save_dir, degree=5, per_channel=False)
     for flat_file in flat_files:
         try:
             print(f"Processing: {flat_file}")
-            with rawpy.imread(os.path.join(flat_dir, flat_file)) as raw:
-                post_kwargs = dict(
-                    use_camera_wb=True,
-                    half_size=False,
-                    no_auto_bright=True,
-                    output_bps=16,
-                    gamma=(1, 1)
-                )
-                if LINEAR_OUTPUT_COLORSPACE is not None:
-                    post_kwargs['output_color'] = LINEAR_OUTPUT_COLORSPACE
-                flat = raw.postprocess(**post_kwargs)
-                fit_polynomial_to_flat_and_save(flat, flat_file[:-4], save_dir, degree=degree, per_channel=per_channel)
+            flat = load_flat_image_linear(os.path.join(flat_dir, flat_file),
+                                          tiff_input_gamma=tiff_input_gamma)
+            # splitext (not [:-4]) so both .tif and .tiff strip correctly
+            base_name = os.path.splitext(flat_file)[0]
+            fit_polynomial_to_flat_and_save(flat, base_name, save_dir, degree=degree,
+                                            per_channel=per_channel, fit_subsample=fit_subsample)
         except Exception as e:
             print(f"  ERROR processing {flat_file}: {e}")
             continue
@@ -224,7 +275,9 @@ if __name__ == "__main__":
     print(f"Output directory: {coeffs_save_dir}")
     print("=" * 60)
     
-    process_and_save_flat_files(flat_dir, coeffs_save_dir, degree=args.degree, per_channel=args.per_channel)
+    process_and_save_flat_files(flat_dir, coeffs_save_dir, degree=args.degree,
+                                per_channel=args.per_channel, fit_subsample=args.fit_subsample,
+                                tiff_input_gamma=args.tiff_input_gamma)
     
     print("\nNOTE: When processing images, use the matching mode:")
     if args.per_channel:
