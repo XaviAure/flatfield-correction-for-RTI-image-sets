@@ -1,6 +1,6 @@
 """
 Polynomial Coefficient Generator for Flatfield Correction
-Generates polynomial coefficients from Sony ARW white board reference images
+Generates polynomial coefficients from camera RAW or TIFF white board reference images
 
 For RTI in Cultural Heritage: Capture white board at object position for each LED to model 
 combined lens vignetting + LED illumination patterns (hotspots, falloff, colour variations)
@@ -28,9 +28,30 @@ if COLORSPACE_ENUM is not None:
     if LINEAR_OUTPUT_COLORSPACE is None:
         LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "sRGB", None)
 
+# Supported input extensions: camera RAW (any format LibRaw/rawpy decodes)
+# plus 8/16-bit TIFF. Keep this list in sync with flatfield_main.py.
+RAW_EXTENSIONS = (
+    '.arw', '.srf', '.sr2',           # Sony
+    '.nef', '.nrw',                   # Nikon
+    '.cr2', '.cr3', '.crw',           # Canon
+    '.raf',                           # Fujifilm
+    '.rw2',                           # Panasonic
+    '.orf',                           # Olympus / OM System
+    '.pef',                           # Pentax
+    '.dng',                           # Adobe / Leica / phones
+    '.iiq',                           # Phase One
+    '.3fr', '.fff',                   # Hasselblad
+    '.raw', '.rwl',                   # Leica
+    '.mrw',                           # Minolta
+    '.x3f',                           # Sigma
+)
+TIFF_EXTENSIONS = ('.tif', '.tiff')
+INPUT_EXTENSIONS = RAW_EXTENSIONS + TIFF_EXTENSIONS
+
+
 def parse_arguments():
     parser = argparse.ArgumentParser(
-        description='Generate polynomial coefficients from Sony ARW white board flatfield images.',
+        description='Generate polynomial coefficients from camera RAW or TIFF white board flatfield images.',
         epilog='Example: python calculate_polynomial_coefficients.py --per-channel'
     )
     parser.add_argument('--per-channel', action='store_true', 
@@ -38,7 +59,7 @@ def parse_arguments():
     parser.add_argument('--degree', type=int, default=5, choices=[3, 5, 7, 9],
                        help='Polynomial degree (default: 5). Use 7 or 9 for sharp LED hotspots')
     parser.add_argument('--flat-dir', type=str, default='RTI_flats',
-                       help='Directory containing white board ARW images (default: RTI_flats)')
+                       help='Directory containing white board RAW/TIFF images (default: RTI_flats)')
     parser.add_argument('--output-dir', type=str, default='flat_coeffs',
                        help='Output directory for coefficient files (default: flat_coeffs)')
     parser.add_argument('--fit-subsample', type=int, default=4,
@@ -50,7 +71,7 @@ def parse_arguments():
                        help='Gamma encoding of 16-bit TIFF inputs (default: srgb). Flatfield '
                             'math requires linear light: "srgb" undoes the standard sRGB '
                             'encoding applied by most raw converters; use "linear" only if '
-                            'your TIFFs were exported with linear gamma. Ignored for ARW '
+                            'your TIFFs were exported with linear gamma. Ignored for RAW '
                             'files (raw decoding is always linear).')
     return parser.parse_args()
 
@@ -68,11 +89,11 @@ def load_flat_image_linear(path, tiff_input_gamma='srgb'):
     """
     Load a white board reference image as linear-light values.
 
-    ARW files are decoded with rawpy (linear by construction). 16-bit TIFFs
+    RAW files are decoded with rawpy/LibRaw (linear by construction). 16-bit TIFFs
     are read with tifffile and linearized according to tiff_input_gamma,
     because dividing by a gamma-encoded flat would mis-correct the images.
     """
-    if path.lower().endswith(('.tif', '.tiff')):
+    if path.lower().endswith(TIFF_EXTENSIONS):
         image = tifffile.imread(path)
         if image.ndim == 3 and image.shape[2] == 4:
             image = image[:, :, :3]  # drop alpha
@@ -209,23 +230,23 @@ def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, pe
 def process_and_save_flat_files(flat_dir, save_dir, degree=5, per_channel=False, fit_subsample=4,
                                 tiff_input_gamma='srgb'):
     """
-    Process all white board ARW files in flat_dir and generate polynomial coefficients.
+    Process all white board RAW/TIFF files in flat_dir and generate polynomial coefficients.
     
     Each white board image should correspond to one LED position in your RTI setup.
     
     Args:
-        flat_dir: Directory containing white board flatfield ARW images
+        flat_dir: Directory containing white board flatfield RAW/TIFF images
         save_dir: Directory to save coefficient files
         degree: Polynomial degree (default: 5)
         per_channel: If True, fit R, G, B separately for color accuracy
     """
-    # Find all ARW and TIFF files
+    # Find all camera RAW and TIFF files
     flat_files = sorted(f for f in os.listdir(flat_dir)
-                        if f.lower().endswith(('.arw', '.tif', '.tiff')))
+                        if f.lower().endswith(INPUT_EXTENSIONS))
 
     if not flat_files:
-        print(f"ERROR: No ARW or TIFF files found in '{flat_dir}'")
-        print("Supported inputs: Sony ARW raw files and 8/16-bit TIFFs. Please check your file paths.")
+        print(f"ERROR: No RAW or TIFF files found in '{flat_dir}'")
+        print(f"Supported inputs: camera RAW ({len(RAW_EXTENSIONS)} formats via LibRaw) and 8/16-bit TIFFs.")
         return
     
     num_coeffs = int((degree+1)*(degree+2)/2)
@@ -262,7 +283,7 @@ if __name__ == "__main__":
     # Check if input directory exists
     if not os.path.exists(flat_dir):
         print(f"ERROR: Flatfield directory '{flat_dir}' does not exist!")
-        print(f"Please create it and add your Sony ARW white board images.")
+        print(f"Please create it and add your white board RAW or TIFF images.")
         exit(1)
     
     # Create output directory
