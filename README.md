@@ -1,7 +1,8 @@
-# Flat-Field Correction for RTI (Sony ARW)
+# Flat-Field Correction for RTI (camera RAW + TIFF)
 
 Polynomial flat-fielding for Reflectance Transformation Imaging (RTI) and related photometric workflows. The scripts estimate a smooth illumination model from white-board captures (one per LED position) and apply the matched correction to each object image.
 
+- Accepts **camera RAW** (any format LibRaw/rawpy decodes — ARW, NEF, CR2/CR3, RAF, RW2, ORF, PEF, DNG, IIQ, 3FR …) and **8/16-bit TIFF**
 - Works in **linear** space (γ = 1) to preserve multiplicative ratios  
 - **Grayscale** or **per-channel** (RGB) fits  
 - Memory-safe polynomial evaluation (no giant design matrices)  
@@ -23,7 +24,7 @@ Python ≥3.8 recommended.
 
 ```
 project_root/
-├─ RTI_flats/                 # White-board captures (image_001.ARW, …)
+├─ RTI_flats/                 # White-board captures (image_001.ARW / .NEF / .CR3 / .tif, …)
 ├─ RTI_images/                # One subfolder per RTI set (RTI_01/, RTI_02/, …)
 ├─ flat_coeffs/               # Created on coefficient generation
 ├─ calculate_polynomial_coefficients.py
@@ -32,6 +33,13 @@ project_root/
 ```
 
 **Naming:** Files matched by number—`FLAT_01.ARW` ↔ `image_01_coeffs.pkl` works. Prefixes can differ; digits must match.
+
+**Input formats:** RAW files are decoded by rawpy/LibRaw in linear light, so any
+supported camera brand works — the correction is a per-pixel division and is not
+brand-specific. TIFF input is also accepted; because the maths requires linear
+light, TIFFs are linearised on load. Use `--tiff-input-gamma srgb` (the default)
+for TIFFs exported from a raw converter, or `--tiff-input-gamma linear` for
+linear-gamma exports. Pass the **same** setting to both scripts.
 
 ---
 
@@ -94,6 +102,12 @@ For RTI/photometric-stereo stacks, avoid any frame-wise auto adjustments; keep s
 - **Shape warnings**: coefficients were derived at a different resolution/crop. Re-capture/recompute for best results.
 - **Clipping warnings**: Corrected values exceed 16-bit range. Review flat captures if >1% of pixels clip.
 - **Performance**: set `--num-cores` sensibly; RAW decode and TIFF write are I/O-heavy.
+- **Memory**: coefficient fitting subsamples pixels by default (`--fit-subsample 4`).
+  Use `1` to fit on every pixel (~5 GB RAM at degree 5 on a 61 MP image); the fitted
+  surface is smooth, so subsampling does not measurably change the coefficients.
+- **Mixed formats**: a folder may contain a mix of RAW and TIFF files; each is loaded
+  with the appropriate decoder. Output folders created by this tool
+  (`*_flatfield_*`, `median_images_*`) are skipped so re-runs never ingest their own output.
 
 ---
 
