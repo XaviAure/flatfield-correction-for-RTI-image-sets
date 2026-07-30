@@ -1,5 +1,5 @@
 """
-Flatfield Correction Tool for Sony ARW RAW Images
+Flatfield Correction Tool for Camera RAW and TIFF Images
 Applies polynomial-based flatfield correction for RTI image sets in cultural heritage documentation
 
 Corrects for combined lens vignetting + LED illumination patterns by applying
@@ -25,7 +25,7 @@ __version__ = "1.2.0"
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
-    description='Process Sony ARW raw images with flatfield correction and generate outputs.',
+    description='Process camera RAW or TIFF images with flatfield correction and generate outputs.',
     epilog='Example: python flatfield_main.py --per-channel --coeffs-path ./flat_coeffs --parent-folder ./RTI_images'
     )
     parser.add_argument('--all', action='store_true', help='Generate all outputs (TIFF, JPG, and median)')
@@ -50,7 +50,7 @@ def parse_arguments():
                             'Flatfield correction is a division and is only valid in linear '
                             'light: "srgb" undoes the standard sRGB encoding applied by most '
                             'raw converters before correcting; use "linear" only if your '
-                            'TIFFs were exported with linear gamma. Ignored for ARW files. '
+                            'TIFFs were exported with linear gamma. Ignored for RAW files. '
                             'Must match the setting used when generating coefficients from '
                             'TIFF white boards.')
     args = parser.parse_args()
@@ -132,15 +132,32 @@ def setup_directories(args, folder_name):
 # Fixed Parameters
 # ---------------------------
 # Optional cropping to match other processing workflows (e.g., RawTherapee exports)
-# Set to camera native resolution (e.g., 9504×6336 for Sony A7RV) to disable cropping
+# Set to your camera's native resolution (e.g., 9504×6336 for a Sony A7RV) to disable cropping
 target_width = 7956
 target_height = 5312
 shift_x = 0
 shift_y = 0
 center_crop = True
 
-# Supported input extensions: Sony ARW raw files plus 8/16-bit TIFFs
-RAW_EXTENSIONS = ('.arw',)
+# Supported input extensions: camera RAW (any format LibRaw/rawpy decodes)
+# plus 8/16-bit TIFF. The flatfield correction itself is a per-pixel division,
+# so nothing here is brand-specific; use_camera_wb reads the white balance
+# from whichever file is supplied.
+RAW_EXTENSIONS = (
+    '.arw', '.srf', '.sr2',           # Sony
+    '.nef', '.nrw',                   # Nikon
+    '.cr2', '.cr3', '.crw',           # Canon
+    '.raf',                           # Fujifilm
+    '.rw2',                           # Panasonic
+    '.orf',                           # Olympus / OM System
+    '.pef',                           # Pentax
+    '.dng',                           # Adobe / Leica / phones
+    '.iiq',                           # Phase One
+    '.3fr', '.fff',                   # Hasselblad
+    '.raw', '.rwl',                   # Leica
+    '.mrw',                           # Minolta
+    '.x3f',                           # Sigma
+)
 TIFF_EXTENSIONS = ('.tif', '.tiff')
 INPUT_EXTENSIONS = RAW_EXTENSIONS + TIFF_EXTENSIONS
 
@@ -194,9 +211,9 @@ def srgb_to_linear(srgb):
 
 def load_input_image_linear(path, tiff_input_gamma='srgb'):
     """
-    Load an input image (ARW or TIFF) as linear-light uint16 RGB.
+    Load an input image (camera RAW or TIFF) as linear-light uint16 RGB.
 
-    ARW files are decoded with rawpy, which outputs linear light directly.
+    RAW files are decoded with rawpy/LibRaw, which outputs linear light directly.
     TIFFs are read with tifffile and linearized according to tiff_input_gamma,
     because the flatfield division is only mathematically valid in linear light.
     """
@@ -697,7 +714,7 @@ def process_single_raw_image(img_file, paths, per_channel=False):
     if coeffs_path and os.path.exists(coeffs_path):
         print(f"Processing {img_file} with {coeffs_path}")
 
-        # Load the image as linear light (rawpy for ARW, tifffile for TIFF)
+        # Load the image as linear light (rawpy for RAW, tifffile for TIFF)
         image = load_input_image_linear(
             os.path.join(paths['img_dir'], img_file),
             tiff_input_gamma=paths.get('tiff_input_gamma', 'srgb')
@@ -731,7 +748,7 @@ def print_config(args, paths):
     print(f"Input directory: {paths['img_dir']}")
     print(f"Coefficients directory: {paths['coeffs_dir']}")
     print(f"Correction mode: {'Per-channel (R, G, B)' if args.per_channel else 'Grayscale'}")
-    print(f"TIFF input gamma: {args.tiff_input_gamma} (ARW inputs are always linear)")
+    print(f"TIFF input gamma: {args.tiff_input_gamma} (RAW inputs are always linear)")
     
     if args.all or args.tiff:
         print(f"Output TIFF directory: {paths['output_dir_tiff']}")
@@ -780,7 +797,7 @@ if __name__ == "__main__":
         print(f"ERROR: Parent folder '{parent_folder}' does not exist or is not a directory.")
         exit(1)
     
-    # Find all subfolders with input images (ARW or TIFF)
+    # Find all subfolders with input images (camera RAW or TIFF)
     image_folders = []
     for folder_name in sorted(os.listdir(parent_folder)):
         # Skip output folders generated by this tool - important now that
@@ -796,8 +813,8 @@ if __name__ == "__main__":
                 image_folders.append(folder_name)
 
     if not image_folders:
-        print(f"ERROR: No folders with ARW or TIFF images found in '{parent_folder}'.")
-        print(f"Supported inputs: Sony ARW raw files and 8/16-bit TIFFs. Please check your file paths.")
+        print(f"ERROR: No folders with RAW or TIFF images found in '{parent_folder}'.")
+        print(f"Supported inputs: camera RAW ({len(RAW_EXTENSIONS)} formats via LibRaw) and 8/16-bit TIFFs.")
         exit(1)
     
     print("=" * 80)
@@ -816,11 +833,11 @@ if __name__ == "__main__":
         # Print configuration for this folder
         print_config(args, paths)
         
-        # Get all input files (ARW or TIFF) in this folder
+        # Get all input files (camera RAW or TIFF) in this folder
         raw_files = sorted(f for f in os.listdir(paths['img_dir'])
                            if f.lower().endswith(INPUT_EXTENSIONS))
         if not raw_files:
-            print(f"Warning: No ARW or TIFF files found in {folder_name}, skipping.")
+            print(f"Warning: No RAW or TIFF files found in {folder_name}, skipping.")
             continue
 
         print(f"Found {len(raw_files)} input images to process.")
