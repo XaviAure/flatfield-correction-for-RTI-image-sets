@@ -8,7 +8,7 @@ combined lens vignetting + LED illumination patterns (hotspots, falloff, colour 
 Supports polynomial degrees 3-9 (default 5) to match lighting complexity.
 
 Author: Xavier Aure Calvet
-Version: 1.1.0
+Version: 1.2.1
 """
 
 import os
@@ -21,12 +21,15 @@ import pickle  # For saving polynomial coefficients
 from sklearn.preprocessing import PolynomialFeatures
 from sklearn.linear_model import LinearRegression
 
+# Output primaries for RAW decoding. Linearity comes from gamma=(1, 1); the
+# colour space is a separate choice. Up to v1.2.0 this was ColorSpace.raw
+# (the camera's native RGB, no colour matrix), so "sRGB" TIFF/JPEG outputs
+# were really camera RGB with an sRGB curve, visibly desaturated, and
+# per-channel flats were fitted in camera space. Use linear sRGB, the same
+# space normal_and_albedo_generation.py decodes to.
 COLORSPACE_ENUM = getattr(rawpy, "ColorSpace", None)
-LINEAR_OUTPUT_COLORSPACE = None
-if COLORSPACE_ENUM is not None:
-    LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "raw", None)
-    if LINEAR_OUTPUT_COLORSPACE is None:
-        LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "sRGB", None)
+LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "sRGB", None) if COLORSPACE_ENUM is not None else None
+COEFFICIENT_COLOUR_SPACE = 'linear sRGB'
 
 # Supported input extensions: camera RAW (any format LibRaw/rawpy decodes)
 # plus 8/16-bit TIFF. Keep this list in sync with flatfield_main.py.
@@ -200,7 +203,8 @@ def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, pe
                 'degree': degree,
                 'channels': coeffs_list,
                 'powers': powers,
-                'coordinate_normalization': '[-1, 1]'
+                'coordinate_normalization': '[-1, 1]',
+                'colour_space': COEFFICIENT_COLOUR_SPACE
             }, f)
         
     else:
@@ -222,7 +226,8 @@ def fit_polynomial_to_flat_and_save(flat, flat_file_name, save_dir, degree=5, pe
                 'intercept': intercept,
                 'shape': flat.shape,
                 'powers': powers,
-                'coordinate_normalization': '[-1, 1]'
+                'coordinate_normalization': '[-1, 1]',
+                'colour_space': COEFFICIENT_COLOUR_SPACE
             }, f)
     
     print(f"  Coefficients saved: {coeffs_path}")

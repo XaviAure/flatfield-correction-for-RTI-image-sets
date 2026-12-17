@@ -6,7 +6,7 @@ Corrects for combined lens vignetting + LED illumination patterns by applying
 position-specific corrections derived from white board reference captures.
 
 Author: Xavier Aure Calvet
-Version: 1.2.0
+Version: 1.2.1
 License: GPL-3.0
 """
 
@@ -161,12 +161,15 @@ RAW_EXTENSIONS = (
 TIFF_EXTENSIONS = ('.tif', '.tiff')
 INPUT_EXTENSIONS = RAW_EXTENSIONS + TIFF_EXTENSIONS
 
+# Output primaries for RAW decoding. Linearity comes from gamma=(1, 1); the
+# colour space is a separate choice. Up to v1.2.0 this was ColorSpace.raw
+# (the camera's native RGB, no colour matrix), so "sRGB" TIFF/JPEG outputs
+# were really camera RGB with an sRGB curve, visibly desaturated, and
+# per-channel flats were fitted in camera space. Use linear sRGB, the same
+# space normal_and_albedo_generation.py decodes to.
 COLORSPACE_ENUM = getattr(rawpy, "ColorSpace", None)
-LINEAR_OUTPUT_COLORSPACE = None
-if COLORSPACE_ENUM is not None:
-    LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "raw", None)
-    if LINEAR_OUTPUT_COLORSPACE is None:
-        LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "sRGB", None)
+LINEAR_OUTPUT_COLORSPACE = getattr(COLORSPACE_ENUM, "sRGB", None) if COLORSPACE_ENUM is not None else None
+COEFFICIENT_COLOUR_SPACE = 'linear sRGB'
 COORDINATE_NORMALIZATION_DEFAULT = '[-1, 1]'
 COORDINATE_NORMALIZATION_PIXEL = 'pixel'
 
@@ -478,6 +481,29 @@ def save_tiff_image(image, output_path, bit_depth=16, linear=False):
             srgb_16bit = apply_srgb_gamma_16bit(image)
             tifffile.imwrite(output_path, srgb_16bit)
 
+_LEGACY_FLAT_WARNED = False
+_CAMERA_SPACE_FLAT_WARNED = False
+
+# rawpy/LibRaw's DEFAULT output curve, gamma=(2.222, 4.5): BT.709 with LibRaw's
+# continuity constants. Legacy coefficient files were fitted on images encoded
+# with it. Checked against a gamma=(1, 1) decode of the same RAW: ratio 0.9998.
+_RAWPY_DEFAULT_GAMMA_POWER = 1.0 / 2.222
+_RAWPY_DEFAULT_GAMMA_SLOPE = 4.5
+_RAWPY_DEFAULT_GAMMA_BREAK = 0.018053968510
+_RAWPY_DEFAULT_GAMMA_OFFSET = 0.099296826809
+
+
+def _decode_rawpy_default_gamma(encoded):
+    """Invert rawpy's default output curve; input/output scaled to [0, 1]."""
+    encoded = np.asarray(encoded, dtype=np.float32)
+    threshold = _RAWPY_DEFAULT_GAMMA_BREAK * _RAWPY_DEFAULT_GAMMA_SLOPE
+    upper = np.maximum(encoded, threshold)
+    power_part = ((upper + _RAWPY_DEFAULT_GAMMA_OFFSET)
+                  / (1.0 + _RAWPY_DEFAULT_GAMMA_OFFSET)) ** (1.0 / _RAWPY_DEFAULT_GAMMA_POWER)
+    return np.where(encoded < threshold, encoded / _RAWPY_DEFAULT_GAMMA_SLOPE,
+                    power_part).astype(np.float32)
+
+
 def load_polynomial_and_apply(image, coeffs_path, per_channel=False):
     """Load polynomial coefficients and apply flatfield correction without huge matrices."""
 
@@ -508,6 +534,15 @@ def load_polynomial_and_apply(image, coeffs_path, per_channel=False):
             print("  Using coefficient mode from file to ensure compatibility.")
             per_channel = stored_per_channel
 
+        if per_channel and 'colour_space' not in coeffs_data:
+            global _CAMERA_SPACE_FLAT_WARNED
+            if not _CAMERA_SPACE_FLAT_WARNED:
+                print("  WARNING: these per-channel coefficients were fitted in the camera's raw "
+                      "colour space (calculate_polynomial_coefficients.py up to v1.2.0), but images "
+                      "are now decoded to linear sRGB. Colours will be slightly mis-corrected; "
+                      "refit them with the current version (grayscale fits are unaffected).")
+                _CAMERA_SPACE_FLAT_WARNED = True
+
         if per_channel:
             if image.ndim == 3:
                 coords = _prepare_coordinate_grids(image.shape[:2], coord_norm)
@@ -522,7 +557,7 @@ def load_polynomial_and_apply(image, coeffs_path, per_channel=False):
             # Single channel fallback with per-channel coefficients
             channel_info = coeffs_data['channels'][0]
             coords = _prepare_coordinate_grids(image.shape[:2], coord_norm)
-            _warn_shape_mismatch(channel_info.get('shape'), image.shape, "Channel 0")
+            _warn_shape_mismatch(channel_info.get('shape'), image.shape[:2], "Channel 0")
             fitted_flat = _evaluate_poly_2d(channel_info['coef'], channel_info['intercept'], powers, coords)
             return flat_field_correction(image, fitted_flat)
 
@@ -530,18 +565,33 @@ def load_polynomial_and_apply(image, coeffs_path, per_channel=False):
         coef = coeffs_data['coef']
         intercept = coeffs_data['intercept']
         coords = _prepare_coordinate_grids(image.shape[:2], coord_norm)
-        _warn_shape_mismatch(coeffs_data.get('shape'), image.shape, "Grayscale")
+        _warn_shape_mismatch(coeffs_data.get('shape'), image.shape[:2], "Grayscale")
         fitted_flat = _evaluate_poly_2d(coef, intercept, powers, coords)
         return flat_field_correction(image, fitted_flat)
 
-    # Old tuple format fallback
+    # Old tuple format fallback: (coef, intercept, shape). Only the pre-release
+    # (2023-24) coefficient script wrote it, and it fitted
+    #   - with ``x, y = np.indices(shape)``, i.e. x = ROW and y = COLUMN, in
+    #     pixel units; and
+    #   - on rawpy's default gamma-ENCODED output (no gamma=(1, 1)), 16-bit.
+    # Until v1.2.1 these files were evaluated with x = column on linear images:
+    # transposed and far too gentle (on a white board they left 7-24 %
+    # unevenness where no correction left 10-18 %). Evaluate them as they were
+    # fitted and decode back to linear light.
+    global _LEGACY_FLAT_WARNED
+    if not _LEGACY_FLAT_WARNED:
+        print("  NOTE: legacy (tuple) coefficient files: evaluated with x = row and decoded "
+              "from rawpy's default gamma, as they were fitted. Refitting with the current "
+              "calculate_polynomial_coefficients.py is better.")
+        _LEGACY_FLAT_WARNED = True
     coef, intercept, shape = coeffs_data
     coef = np.asarray(coef, dtype=np.float32)
     degree = _infer_degree_from_terms(len(coef))
     powers = _generate_2d_powers(degree)
-    coords = _prepare_coordinate_grids(image.shape[:2], COORDINATE_NORMALIZATION_PIXEL)
-    _warn_shape_mismatch(shape, image.shape, "Legacy grayscale")
-    fitted_flat = _evaluate_poly_2d(coef, intercept, powers, coords)
+    column_grid, row_grid = _prepare_coordinate_grids(image.shape[:2], COORDINATE_NORMALIZATION_PIXEL)
+    _warn_shape_mismatch(shape, image.shape[:2], "Legacy grayscale")
+    fitted_flat_encoded = _evaluate_poly_2d(coef, intercept, powers, (row_grid, column_grid))
+    fitted_flat = _decode_rawpy_default_gamma(fitted_flat_encoded / 65535.0)
     return flat_field_correction(image, fitted_flat)
 
 def crop_image(image, target_width, target_height, start_x=0, start_y=0, center_crop=False, shift_x=0, shift_y=0):

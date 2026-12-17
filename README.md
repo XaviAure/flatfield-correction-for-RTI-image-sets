@@ -84,8 +84,8 @@ Pick 4–8 near-perpendicular lights to suppress highlights and shadows, adjusti
 
 Flat-fielding is a **multiplicative** correction and must be done on **linear** data.
 
-- The scripts load RAW with `gamma=(1,1)`, `no_auto_bright=True`, apply camera WB (multiplicative), and then divide by the fitted flat.
-- **Linear adjustments** (safe before *or* after flat-field): per-channel gains, exposure scalars, 3×3 colour matrices.
+- The scripts load RAW with `gamma=(1,1)`, `no_auto_bright=True`, camera WB and **linear sRGB** primaries (`output_color=sRGB`), and then divide by the fitted flat.
+- **Linear adjustments** (safe before *or* after flat-field): per-channel gains and exposure scalars always; 3×3 colour matrices only with **grayscale** flats. Per-channel flats do not commute with a colour matrix, so they must be applied in the colour space they were fitted in (linear sRGB from v1.2.1).
 - **Non-linear adjustments** (do **after** flat-field): tone curves, gamma ≠ 1, LUTs, filmic/DRC, local contrast.
 
 **Using RawTherapee before flat-field:** allowed **only** if you export **linear** 16-bit TIFF and apply *strictly linear* calibration (WB, exposure scalar, chart-derived matrix/gains), with identical settings for every frame. Otherwise, flat-field first, then colour-grade.
@@ -100,6 +100,7 @@ For RTI/photometric-stereo stacks, avoid any frame-wise auto adjustments; keep s
 - **No coefficients found**: check that flat and image numbering match (`image_001`, `image_002`, …).
 - **Numbers drive matching**: The applicator extracts the numeric token (e.g. `01`) and pairs it with any file named like `*_01_coeffs*.pkl`. Prefixes may differ (`RTI_01`, `FLAT_01`, etc.), but the digits must match.
 - **Shape warnings**: coefficients were derived at a different resolution/crop. Re-capture/recompute for best results.
+- **Legacy coefficient files** (a pickled `(coef, intercept, shape)` tuple from the pre-release 2023–24 script) were fitted on gamma-encoded images with x = row. From v1.2.1 they are read that way (rows first, decoded from rawpy's default gamma) and a note is printed; refitting with the current script is still better.
 - **Clipping warnings**: Corrected values exceed 16-bit range. Review flat captures if >1% of pixels clip.
 - **Performance**: set `--num-cores` sensibly; RAW decode and TIFF write are I/O-heavy.
 - **Memory**: coefficient fitting subsamples pixels by default (`--fit-subsample 4`).
@@ -148,3 +149,11 @@ python flatfield_main.py --coeffs-path flat_coeffs --parent-folder RTI_images --
 python flatfield_main.py --coeffs-path flat_coeffs --parent-folder RTI_images \
     --median --median-format png --median-bit-depth 16 --median-range "01-08"
 ```
+
+---
+
+## Changes in v1.2.1 (2026-12-09)
+
+- **Legacy coefficient files are read correctly.** Files in the old tuple format were fitted with `x, y = np.indices(shape)` (x = row) on rawpy's default gamma-encoded output, but `flatfield_main.py` evaluated them with x = column on linear images: transposed and far too gentle. On a set of white-board captures this left 7–24 % unevenness where no correction left 10–18 %; read correctly, the same files leave 0.8–1.8 %. Anything corrected with legacy files before v1.2.1 should be reprocessed. Files written by any released version of `calculate_polynomial_coefficients.py` (dict format) were always read correctly.
+- **RAWs are decoded to linear sRGB, not the camera's raw colour space.** Up to v1.2.0 `output_color` was `ColorSpace.raw`, so the "sRGB" TIFF/JPEG/PNG outputs were camera RGB with an sRGB curve (visibly desaturated: for a Sony A7R II the camera-to-sRGB matrix has diagonal 1.4–1.7 and off-diagonals down to −0.57), and per-channel flats were fitted in camera space. Grayscale flats are essentially unaffected; per-channel coefficient files from v1.2.0 or earlier trigger a warning and should be refitted. New coefficient files record `colour_space: linear sRGB`.
+- The shape-mismatch warning no longer fires for every RGB image with grayscale coefficients.
